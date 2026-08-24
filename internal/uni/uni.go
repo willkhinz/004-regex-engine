@@ -39,6 +39,9 @@ var scriptsByLower = func() map[string]string {
 	return m
 }()
 
+// PropM reports whether r is a combining mark (\p{M}).
+func PropM(r rune) bool { return unicode.Is(unicode.M, r) }
+
 // FoldOrbit returns the simple-case-fold orbit of r, including r itself.
 func FoldOrbit(r rune) []rune {
 	orbit := []rune{r}

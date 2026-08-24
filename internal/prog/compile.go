@@ -8,12 +8,45 @@ import (
 	"oxregex/internal/uni"
 )
 
+var _ = utf8.RuneLen
+
 const (
 	// MaxInsts bounds program size after {n,m} expansion.
 	MaxInsts = 200000
 	// MaxLooks bounds nested/sub lookaround programs.
 	MaxLooks = 256
 )
+
+var markClassNode *syntax.Class
+
+func init() {
+	pr, err := uni.PropByName("M")
+	if err != nil {
+		panic("unicode M category missing")
+	}
+	markClassNode = &syntax.Class{Props: []*uni.Prop{pr}}
+}
+
+// graphemeAst lowers \X to plain nodes: (?:\r\n|.(?:\p{M}*)).
+func graphemeAst() syntax.Node {
+	return &syntax.Alternate{Subs: []syntax.Node{
+		&syntax.Concat{Subs: []syntax.Node{&syntax.Lit{R: '\r'}, &syntax.Lit{R: '\n'}}},
+		&syntax.Concat{Subs: []syntax.Node{
+			&syntax.Any{DotAll: true},
+			&syntax.Repeat{Sub: markClassNode, Min: 0, Max: -1},
+		}},
+	}}
+}
+
+// newlineSeqAst lowers \R to (?:\r\n|[\n\v\f\r\x85\u2028\u2029]).
+func newlineSeqAst() syntax.Node {
+	return &syntax.Alternate{Subs: []syntax.Node{
+		&syntax.Concat{Subs: []syntax.Node{&syntax.Lit{R: '\r'}, &syntax.Lit{R: '\n'}}},
+		&syntax.Class{Ranges: [][2]rune{
+			{'\n', '\n'}, {'\v', '\r'}, {0x85, 0x85}, {0x2028, 0x2029},
+		}},
+	}}
+}
 
 type compiler struct {
 	insts   []Inst
@@ -93,11 +126,11 @@ func (c *compiler) compileNode(n syntax.Node) error {
 		c.emit(Inst{Op: ORef, X1: int32(t.Idx), CI: t.CI})
 		return nil
 	case *syntax.Grapheme:
-		c.emit(Inst{Op: OGrapheme})
-		return nil
+		// Desugared so every tier sees only single-rune instructions:
+		// \X ≡ (?:\r\n|.(?:\p{M}*)) with dot matching any rune.
+		return c.compileNode(graphemeAst())
 	case *syntax.NewlineSeq:
-		c.emit(Inst{Op: ONewlineSeq})
-		return nil
+		return c.compileNode(newlineSeqAst())
 	case *syntax.Group:
 		if t.Idx >= 0 {
 			c.emit(Inst{Op: OSave, X1: int32(2 * t.Idx)})
