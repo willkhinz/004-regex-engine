@@ -88,11 +88,12 @@ func Compile(pattern string, fl syntax.Flags, o Options) (*Regex, error) {
 	if re.memoCap <= 0 {
 		re.memoCap = defaultMemoCap
 	}
-	if tier == prog.TierRegular && o.POSIX {
+	if o.POSIX {
 		re.posixVM = newPikeVM(p, true)
-	} else if tier == prog.TierRegular {
-		re.posixVM = newPikeVM(p, false)
 	} else {
+		// All tiers match via the memoized backtracking VM: its exploration
+		// order is by construction the Perl leftmost-first priority order,
+		// and memoization keeps the regular subset O(m*n).
 		re.bt = newBTVM(p, re.stepLim, re.memoCap)
 	}
 	return re, nil
@@ -133,10 +134,9 @@ func (re *Regex) spansToMatch(rs *runeSpans, runes []rune) *Match {
 func (re *Regex) Find(b []byte) (*Match, bool, error) {
 	re.lastInput = b
 	runes, _ := decodeRunes(b)
-	switch re.Tier {
-	case prog.TierRegular:
-		vm := re.posixVM
-		sp := vm.find(runes)
+	switch {
+	case re.opts.POSIX:
+		sp := re.posixVM.find(runes)
 		if sp == nil {
 			return nil, false, nil
 		}
@@ -160,8 +160,8 @@ func (re *Regex) Find(b []byte) (*Match, bool, error) {
 func (re *Regex) FindAll(b []byte, limit int) ([]*Match, error) {
 	re.lastInput = b
 	runes, _ := decodeRunes(b)
-	switch re.Tier {
-	case prog.TierRegular:
+	switch {
+	case re.opts.POSIX:
 		sps := re.posixVM.findAll(runes, limit)
 		out := make([]*Match, 0, len(sps))
 		for _, sp := range sps {

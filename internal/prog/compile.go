@@ -67,9 +67,11 @@ type classTable struct{ list []ClassMatcher }
 func Compile(ast *syntax.Ast, feats *Features) (*Prog, error) {
 	ct := &classTable{}
 	c := &compiler{ng: ast.NumGroups, names: ast.Names, nextSl: int32(2*ast.NumGroups + 2), feats: feats, classes: ct}
+	c.emit(Inst{Op: OSave, X1: 0})
 	if err := c.compileNode(ast.Root); err != nil {
 		return nil, err
 	}
+	c.emit(Inst{Op: OSave, X1: 1})
 	c.emit(Inst{Op: OMatch})
 	p := &Prog{
 		Insts: c.insts, NumSlots: int(c.nextSl), NumGroups: c.ng,
