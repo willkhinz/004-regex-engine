@@ -87,7 +87,7 @@ func (c *compiler) compileNode(n syntax.Node) error {
 		c.emit(Inst{Op: OAny, DotAll: t.DotAll})
 		return nil
 	case *syntax.Anchor:
-		c.emit(Inst{Op: OAssert, A: t.Kind, Neg: false})
+		c.emit(Inst{Op: OAssert, A: t.Kind, Multi: t.Multiline})
 		return nil
 	case *syntax.Backref:
 		c.emit(Inst{Op: ORef, X1: int32(t.Idx), CI: t.CI})

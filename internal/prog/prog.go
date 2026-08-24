@@ -40,6 +40,7 @@ type Inst struct {
 	CI      bool
 	DotAll  bool
 	A       syntax.AnchorKind
+	Multi   bool
 	Neg     bool
 	Behind  bool
 	LookIdx int32
@@ -47,6 +48,7 @@ type Inst struct {
 }
 
 type Prog struct {
+	ID        int32
 	Insts     []Inst
 	NumSlots  int   // capture slots 0..2*ng+1 plus loop-guard slots
 	NumGroups int
@@ -57,7 +59,7 @@ type Prog struct {
 	RefGroups []int   // sorted capture groups referenced anywhere
 	HasRefs   bool
 	Tier      Tier
-	FirstByte [256]bool // conservative first-byte filter; AllBytes=true disables
+	FirstByte [256]bool // conservative first-byte filter; UseFilter=false disables
 	UseFilter bool
 	MinRunes  int
 	Anchored  bool // begins with ^ (non-multiline) or \A
