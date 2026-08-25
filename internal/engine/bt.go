@@ -2,6 +2,8 @@ package engine
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"unicode/utf8"
 
 	"oxregex/internal/prog"
@@ -60,6 +62,7 @@ type btVM struct {
 	valsBuf   []int32
 
 	abortErr error
+	progByID map[int32]*prog.Prog
 
 	markProp *uni.Prop
 }
@@ -69,6 +72,15 @@ func newBTVM(p *prog.Prog, stepLimit int64, memoCap int) *btVM {
 	if err != nil {
 		panic("unicode M category missing")
 	}
+	byID := map[int32]*prog.Prog{}
+	var reg func(*prog.Prog)
+	reg = func(q *prog.Prog) {
+		byID[q.ID] = q
+		for _, lp := range q.LookProgs {
+			reg(lp)
+		}
+	}
+	reg(p)
 	nref := len(p.RefGroups)
 	return &btVM{
 		root:      p,
@@ -79,6 +91,7 @@ func newBTVM(p *prog.Prog, stepLimit int64, memoCap int) *btVM {
 		memoCap:   memoCap,
 		stepLimit: stepLimit,
 		markProp:  mp,
+		progByID:  byID,
 	}
 }
 
@@ -208,24 +221,75 @@ func graphemeWidth(runes []rune, pos int32, n int, markProp *uni.Prop) (int32, b
 	return w, true
 }
 
+// abortOrFail converts exhausted alternatives into either an abort (when a
+// cap fired during unwinding) or a clean failure.
+func (vm *btVM) abortOrFail(finish func(outcome, int32) (outcome, int32)) (outcome, int32) {
+	if vm.abortErr != nil {
+		return oAbort, 0
+	}
+	return finish(oFail, 0)
+}
+
 // exec runs from (pc,pos) to a terminal outcome; returns end rune-position
-// on success. Alternatives live on an explicit frame stack so atomic groups
-// can commit their interiors.
-func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo int32, pc, pos int32) (outcome, int32) {
+// on success.
+//
+// Alternatives live on an explicit frame stack (so atomic groups can cut),
+// and memoization points are handled with trampoline frames: entering a
+// memoized state pushes a frame carrying its memo key; when the outcome
+// propagates back through that frame, failures are cached and state is
+// restored. No Go-stack recursion is used for control flow; recursion is
+// limited to lookaround evaluation (bounded by pattern nesting).
+func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, pc, pos int32) (outcome, int32) {
+	const (
+		fNormal uint8 = iota
+		fBarrier
+		fMemo
+	)
 	type frame struct {
+		kind      uint8
 		pc, pos   int32
 		umark     int32
-		isBarrier bool
+		key       memoKey
+		hasKey    bool
 	}
 	var fs []frame
 	baseUndo := len(vm.undo)
+
+	// finish unwinds terminal outcomes through any memo frames, caching
+	// failures along the way.
+	finish := func(res outcome, endPos int32) (outcome, int32) {
+		for len(fs) > 0 {
+			f := fs[len(fs)-1]
+			fs = fs[:len(fs)-1]
+			if f.kind != fMemo {
+				break // enclosing alternative frames: not ours to touch
+			}
+			if res == oFail {
+				vm.restore(int(f.umark))
+				if !vm.rememberFail(f.key) {
+					res = oAbort
+				}
+			}
+		}
+		if res == oFail || res == oIncomplete {
+			vm.restore(baseUndo)
+		}
+		return res, endPos
+	}
 
 	failPath := func() bool {
 		for len(fs) > 0 {
 			f := fs[len(fs)-1]
 			fs = fs[:len(fs)-1]
-			if f.isBarrier {
+			if f.kind == fBarrier {
 				continue // atomic interior: discard silently
+			}
+			if f.kind == fMemo {
+				vm.restore(int(f.umark))
+				if !vm.rememberFail(f.key) {
+					return false
+				}
+				continue
 			}
 			vm.restore(int(f.umark))
 			pc, pos = f.pc, f.pos
@@ -233,6 +297,8 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 		}
 		return false
 	}
+
+	skipMemo := int32(-1)
 
 	for {
 		vm.steps++
@@ -242,31 +308,24 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			return oAbort, 0
 		}
 
-		if memoAt != nil && pc != skipMemo && memoAt[pc] {
+		if os.Getenv("OXRE_TRACE") != "" {
+			fmt.Fprintf(os.Stderr, "[exec] pid=%d pc=%d pos=%d op=%v\n", progID, pc, pos, insts[pc].Op)
+		}
+		skipHere := skipMemo
+		skipMemo = -1
+
+		if memoAt != nil && pc != skipHere && memoAt[pc] {
 			key := vm.buildKey(progID, pc, pos)
 			if v, ok := vm.memo[key]; ok && vm.valsMatch(v) {
 				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
+					return vm.abortOrFail(finish)
 				}
 				continue
 			}
-			res, endPos := vm.exec(progID, insts, memoAt, pc, pc, pos)
-			switch res {
-			case oMatch:
-				return oMatch, endPos
-			case oIncomplete, oAbort:
-				return res, endPos
-			default: // oFail: cache and propagate
-				if !vm.rememberFail(key) {
-					return oAbort, 0
-				}
-				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
-				}
-				continue
-			}
+			fs = append(fs, frame{kind: fMemo, pc: pc, pos: pos,
+				umark: int32(len(vm.undo)), key: key, hasKey: true})
+			skipMemo = pc
+			continue
 		}
 
 		in := &insts[pc]
@@ -275,15 +334,13 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			r, ok, inc := vm.needRune(pos)
 			switch {
 			case inc:
-				vm.restore(baseUndo)
-				return oIncomplete, 0
+				return finish(oIncomplete, 0)
 			case ok && (r == in.R || (in.CI && uni.EqualCI(r, in.R))):
 				pos++
 				pc++
 			default:
 				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
+					return vm.abortOrFail(finish)
 				}
 			}
 			continue
@@ -292,16 +349,14 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			r, ok, inc := vm.needRune(pos)
 			switch {
 			case inc:
-				vm.restore(baseUndo)
-				return oIncomplete, 0
+				return finish(oIncomplete, 0)
 			case ok && vm.root.ClassTab[in.ClassIx].Matches(r):
 				pos++
 				pc++
 			default:
 				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
-				}
+					return vm.abortOrFail(finish)
+					}
 			}
 			continue
 
@@ -309,16 +364,14 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			r, ok, inc := vm.needRune(pos)
 			switch {
 			case inc:
-				vm.restore(baseUndo)
-				return oIncomplete, 0
+				return finish(oIncomplete, 0)
 			case ok && (in.DotAll || r != '\n'):
 				pos++
 				pc++
 			default:
 				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
-				}
+					return vm.abortOrFail(finish)
+					}
 			}
 			continue
 
@@ -332,18 +385,18 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			continue
 
 		case prog.OSplit:
-			fs = append(fs, frame{pc: in.X2, pos: pos, umark: int32(len(vm.undo))})
+			fs = append(fs, frame{kind: fNormal, pc: in.X2, pos: pos,
+				umark: int32(len(vm.undo))})
 			pc = in.X1
 			continue
 
 		case prog.OMatch:
-			return oMatch, pos
+			return finish(oMatch, pos)
 
 		case prog.OFail:
 			if !failPath() {
-				vm.restore(baseUndo)
-				return oFail, 0
-			}
+				return vm.abortOrFail(finish)
+				}
 			continue
 
 		case prog.OLoopGuard:
@@ -357,25 +410,21 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 		case prog.OAssert:
 			ok, needMore := vm.evalAssertKind(in.A, in.Multi, pos)
 			if needMore {
-				vm.restore(baseUndo)
-				return oIncomplete, 0
+				return finish(oIncomplete, 0)
 			}
 			if ok {
 				pc++
 			} else if !failPath() {
-				vm.restore(baseUndo)
-				return oFail, 0
-			}
+				return vm.abortOrFail(finish)
+				}
 			continue
 
 		case prog.ORef:
 			g := in.X1
 			s, e := vm.slots[2*g], vm.slots[2*g+1]
 			if s < 0 || e < 0 {
-				// backreference to unset group fails (Perl/PCRE semantics)
-				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
+				if !failPath() { // unset group fails (Perl/PCRE)
+					return finish(oFail, 0)
 				}
 				continue
 			}
@@ -383,13 +432,11 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			end := int(pos) + ln
 			if end > vm.n {
 				if !vm.atEOF {
-					vm.restore(baseUndo)
-					return oIncomplete, 0
+					return finish(oIncomplete, 0)
 				}
 				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
-				}
+					return vm.abortOrFail(finish)
+					}
 				continue
 			}
 			match := true
@@ -404,18 +451,20 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 				pos += int32(ln)
 				pc++
 			} else if !failPath() {
-				vm.restore(baseUndo)
-				return oFail, 0
-			}
+				return vm.abortOrFail(finish)
+				}
 			continue
 
 		case prog.OLook:
+			if os.Getenv("OXRE_TRACE") != "" {
+				fmt.Fprintf(os.Stderr, "[trace] OLook idx=%d behind=%v neg=%v pos=%d progID=%d looksOfOwner=%d\n",
+					in.LookIdx, in.Behind, in.Neg, pos, progID, len(vm.progByID[progID].LookProgs))
+			}
 			mark := len(vm.undo)
-			res := vm.execLook(in, pos)
+			res := vm.execLook(progID, in, pos)
 			switch res {
 			case oIncomplete:
-				vm.restore(baseUndo)
-				return oIncomplete, 0
+				return finish(oIncomplete, 0)
 			case oAbort:
 				return oAbort, 0
 			}
@@ -426,19 +475,17 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			if satisfied {
 				pc++
 			} else if !failPath() {
-				vm.restore(baseUndo)
-				return oFail, 0
-			}
+				return vm.abortOrFail(finish)
+				}
 			continue
 
 		case prog.OCondLook:
 			lk := &prog.Inst{Op: prog.OLook, LookIdx: in.LookIdx, Neg: in.Neg, Behind: false}
 			mark := len(vm.undo)
-			res := vm.execLook(lk, pos)
+			res := vm.execLook(progID, lk, pos)
 			switch res {
 			case oIncomplete:
-				vm.restore(baseUndo)
-				return oIncomplete, 0
+				return finish(oIncomplete, 0)
 			case oAbort:
 				return oAbort, 0
 			}
@@ -454,7 +501,7 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			continue
 
 		case prog.OAtomicBegin:
-			fs = append(fs, frame{pc: in.X1, isBarrier: true})
+			fs = append(fs, frame{kind: fBarrier, pc: in.X1})
 			pc++
 			continue
 
@@ -462,7 +509,7 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			for len(fs) > 0 {
 				f := fs[len(fs)-1]
 				fs = fs[:len(fs)-1]
-				if f.isBarrier {
+				if f.kind == fBarrier {
 					break
 				}
 			}
@@ -477,60 +524,10 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 			}
 			continue
 
-		case prog.OGrapheme:
-			if int(pos) >= vm.n {
-				if !vm.atEOF {
-					vm.restore(baseUndo)
-					return oIncomplete, 0
-				}
-				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
-				}
-				continue
-			}
-			w2, _ := graphemeWidth(vm.runes, pos, vm.n, vm.markProp)
-			pos += w2
-			pc++
-			continue
-
-		case prog.ONewlineSeq:
-			r, ok, inc := vm.needRune(pos)
-			if inc {
-				vm.restore(baseUndo)
-				return oIncomplete, 0
-			}
-			consumed := int32(0)
-			if ok && false {
-				_ = r
-			}
-			if ok {
-				if r == '\r' {
-					if r2, ok2, _ := vm.needRune(pos + 1); ok2 && r2 == '\n' {
-						consumed = 2
-					} else {
-						consumed = 1
-					}
-				} else if r == '\n' || r == '\v' || r == '\f' || r == 0x85 || r == 0x2028 || r == 0x2029 {
-					consumed = 1
-				}
-			}
-			if consumed == 0 {
-				if !failPath() {
-					vm.restore(baseUndo)
-					return oFail, 0
-				}
-				continue
-			}
-			pos += consumed
-			pc++
-			continue
-
 		default:
 			if !failPath() {
-				vm.restore(baseUndo)
-				return oFail, 0
-			}
+				return vm.abortOrFail(finish)
+				}
 			continue
 		}
 	}
@@ -542,16 +539,16 @@ func (vm *btVM) exec(progID int32, insts []prog.Inst, memoAt []bool, skipMemo in
 // Behind: depths d=0,1,..,(pos-textStart) tried shortest-first; success
 // requires consuming exactly d runes ending exactly at pos; captures come
 // from the first (shortest) successful depth.
-func (vm *btVM) execLook(in *prog.Inst, pos int32) outcome {
-	sub := vm.root.LookProgs[in.LookIdx]
+func (vm *btVM) execLook(ownerID int32, in *prog.Inst, pos int32) outcome {
+	sub := vm.progByID[ownerID].LookProgs[in.LookIdx]
 	if !in.Behind {
-		res, _ := vm.exec(sub.ID, sub.Insts, sub.MemoAt, -1, 0, pos)
+		res, _ := vm.exec(sub.ID, sub.Insts, sub.MemoAt, 0, pos)
 		return res
 	}
 	for d := int32(0); d <= pos; d++ {
 		start := pos - d
 		mark := len(vm.undo)
-		res, end := vm.exec(sub.ID, sub.Insts, sub.MemoAt, -1, 0, start)
+		res, end := vm.exec(sub.ID, sub.Insts, sub.MemoAt, 0, start)
 		switch res {
 		case oMatch:
 			if end == pos {
@@ -651,7 +648,7 @@ func (vm *btVM) find(useFilter bool, filter *[256]bool, minRunes, ng int) (*rune
 			}
 		}
 		vm.resetState()
-		res, end := vm.exec(vm.root.ID, vm.root.Insts, vm.root.MemoAt, -1, 0, s)
+		res, end := vm.exec(vm.root.ID, vm.root.Insts, vm.root.MemoAt, 0, s)
 		switch res {
 		case oMatch:
 			return vm.extract(s, end), nil
@@ -684,7 +681,7 @@ func (vm *btVM) findAll(limit int, useFilter bool, filter *[256]bool, minRunes, 
 			}
 		}
 		vm.resetState()
-		res, end := vm.exec(vm.root.ID, vm.root.Insts, vm.root.MemoAt, -1, 0, s)
+		res, end := vm.exec(vm.root.ID, vm.root.Insts, vm.root.MemoAt, 0, s)
 		switch res {
 		case oMatch:
 			out = append(out, vm.extract(s, end))

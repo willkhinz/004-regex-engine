@@ -54,7 +54,7 @@ type compiler struct {
 	names   map[string]int
 	classes *classTable
 	looks   []*Prog
-	nextSl  int32 // next free slot (after capture slots)
+	slotCtr *int32 // shared across root + lookaround subprograms
 	feats   *Features
 }
 
@@ -66,7 +66,8 @@ type classTable struct{ list []ClassMatcher }
 // [0, 2*NumGroups+2); loop-guard slots follow.
 func Compile(ast *syntax.Ast, feats *Features) (*Prog, error) {
 	ct := &classTable{}
-	c := &compiler{ng: ast.NumGroups, names: ast.Names, nextSl: int32(2*ast.NumGroups + 2), feats: feats, classes: ct}
+	base := int32(2*ast.NumGroups + 2)
+	c := &compiler{ng: ast.NumGroups, names: ast.Names, slotCtr: &base, feats: feats, classes: ct}
 	c.emit(Inst{Op: OSave, X1: 0})
 	if err := c.compileNode(ast.Root); err != nil {
 		return nil, err
@@ -74,7 +75,7 @@ func Compile(ast *syntax.Ast, feats *Features) (*Prog, error) {
 	c.emit(Inst{Op: OSave, X1: 1})
 	c.emit(Inst{Op: OMatch})
 	p := &Prog{
-		Insts: c.insts, NumSlots: int(c.nextSl), NumGroups: c.ng,
+		Insts: c.insts, NumSlots: int(base), NumGroups: c.ng,
 		Names: c.names, ClassTab: ct.list, LookProgs: c.looks,
 		RefGroups: feats.RefGroups,
 	}
@@ -97,8 +98,8 @@ func (c *compiler) emit(i Inst) int32 {
 func (c *compiler) here() int32 { return int32(len(c.insts)) }
 
 func (c *compiler) newGuardSlot() int32 {
-	s := c.nextSl
-	c.nextSl++
+	s := *c.slotCtr
+	*c.slotCtr++
 	return s
 }
 
@@ -245,16 +246,17 @@ func compileSubprog(n syntax.Node, parent *compiler) (*Prog, error) {
 	if len(parent.looks) >= MaxLooks {
 		return nil, ErrTooLarge
 	}
-	sub := &compiler{ng: parent.ng, names: parent.names, nextSl: parent.nextSl,
+	sub := &compiler{ng: parent.ng, names: parent.names, slotCtr: parent.slotCtr,
 		classes: parent.classes, looks: nil, feats: parent.feats}
 	if err := sub.compileNode(n); err != nil {
 		return nil, err
 	}
 	sub.emit(Inst{Op: OMatch})
 	sp := &Prog{
-		Insts: sub.insts, NumSlots: int(sub.nextSl), NumGroups: sub.ng,
-		Names: sub.names, ClassTab: parent.classes.list, RefGroups: parent.feats.RefGroups,
-		HasRefs: len(parent.feats.RefGroups) > 0, Tier: DecideTier(parent.feats),
+		Insts: sub.insts, NumSlots: int(*parent.slotCtr), NumGroups: sub.ng,
+		Names: sub.names, ClassTab: parent.classes.list, LookProgs: sub.looks,
+		RefGroups: parent.feats.RefGroups,
+		HasRefs:   len(parent.feats.RefGroups) > 0, Tier: DecideTier(parent.feats),
 	}
 	markMemo(sp)
 	computeMeta(n, sp)
@@ -368,7 +370,7 @@ func computeMeta(root syntax.Node, p *Prog) {
 		minLen = 0
 	}
 	p.MinRunes = minLen
-	ok := true
+	ok := minLen >= 1 // a nullable pattern can empty-match anywhere: no filter
 	set := map[rune]bool{}
 	firstRunes(root, set, &ok, 0)
 	if ok && len(set) > 0 && len(set) <= 1024 {
@@ -466,8 +468,11 @@ func firstRunes(n syntax.Node, set map[rune]bool, ok *bool, depth int) {
 		return
 	}
 	switch t := n.(type) {
-	case *syntax.Empty, *syntax.Anchor, *syntax.Look:
+	case *syntax.Empty, *syntax.Anchor:
 		// zero-width: contribute nothing, remain nullable
+	case *syntax.Look:
+		// zero-width but constrains following chars; conservatively disable
+		*ok = false
 	case *syntax.Backref:
 		*ok = false
 	case *syntax.Lit:
